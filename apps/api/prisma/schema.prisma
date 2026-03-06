@@ -1,0 +1,383 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================================
+// Multi-tenant Organizations
+// ============================================================
+model Organization {
+  id        String   @id @default(uuid())
+  name      String
+  slug      String   @unique
+  plan      String   @default("free") // free | starter | pro | business | enterprise
+  settings  String   @default("{}") // JSON string for flexible config
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  users        User[]
+  apiKeys      ApiKey[]
+  agents       Agent[]
+  phoneNumbers PhoneNumber[]
+  calls        Call[]
+  webhooks     Webhook[]
+  usageRecords UsageRecord[]
+
+  // Hub relations
+  chatSessions     ChatSession[]
+  generatedContent GeneratedContent[]
+  analysisResults  AnalysisResult[]
+  vapiCalls        VapiCall[]
+  voicePersonas    VoicePersona[]
+}
+
+// ============================================================
+// Users (dashboard access)
+// ============================================================
+model User {
+  id           String   @id @default(uuid())
+  orgId        String
+  email        String   @unique
+  name         String
+  passwordHash String
+  role         String   @default("admin") // admin | developer | viewer
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+}
+
+// ============================================================
+// API Keys
+// ============================================================
+model ApiKey {
+  id          String    @id @default(uuid())
+  orgId       String
+  name        String
+  keyPrefix   String    // First 8 chars for identification (e.g. "vx_live_")
+  keyHash     String    // bcrypt hash of the full key
+  permissions String    @default("all") // all | read | write
+  lastUsedAt  DateTime?
+  expiresAt   DateTime?
+  revoked     Boolean   @default(false)
+  createdAt   DateTime  @default(now())
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([keyHash])
+}
+
+// ============================================================
+// Agents (AI Voice Agents)
+// ============================================================
+model Agent {
+  id             String   @id @default(uuid())
+  orgId          String
+  name           String
+  description    String   @default("")
+  systemPrompt   String   @default("")
+  language       String   @default("en-US")
+  voiceConfig    String   @default("{}") // JSON: { provider, voiceId, speed, pitch }
+  behaviorConfig String   @default("{}") // JSON: { interruptEnabled, sensitivity, silenceTimeout, maxDuration, fallbackMessage, endConditions }
+  llmConfig      String   @default("{}") // JSON: { model, temperature, maxTokens, provider }
+  sttConfig      String   @default("{}") // JSON: { model, language, provider }
+  ttsConfig      String   @default("{}") // JSON: { provider, voiceId }
+  toolsConfig    String   @default("[]") // JSON array of tool definitions
+  memoryConfig   String   @default("{}") // JSON: { type, retentionDays }
+  active         Boolean  @default(true)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  organization Organization  @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  phoneNumbers PhoneNumber[]
+  calls        Call[]
+
+  @@index([orgId])
+}
+
+// ============================================================
+// Phone Numbers
+// ============================================================
+model PhoneNumber {
+  id            String    @id @default(uuid())
+  orgId         String
+  agentId       String?
+  number        String    @unique
+  country       String
+  provider      String    @default("twilio")
+  providerSid   String?   // Twilio SID or provider reference
+  provisionedAt DateTime  @default(now())
+  releasedAt    DateTime?
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  agent        Agent?       @relation(fields: [agentId], references: [id], onDelete: SetNull)
+  calls        Call[]
+
+  @@index([orgId])
+  @@index([agentId])
+}
+
+// ============================================================
+// Calls
+// ============================================================
+model Call {
+  id              String    @id @default(uuid())
+  orgId           String
+  agentId         String?
+  phoneNumberId   String?
+  direction       String    // inbound | outbound | web
+  fromNumber      String?
+  toNumber        String?
+  status          String    @default("initiated") // initiated | ringing | in-progress | completed | failed
+  durationSeconds Int?
+  startedAt       DateTime  @default(now())
+  endedAt         DateTime?
+  endReason       String?   // completed | caller-hangup | agent-hangup | error | timeout | transferred
+  latencyP50Ms    Int?
+  latencyP95Ms    Int?
+  totalCostUsd    Float     @default(0)
+  metadata        String    @default("{}") // JSON
+  recordingUrl    String?
+
+  organization  Organization       @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  agent         Agent?             @relation(fields: [agentId], references: [id], onDelete: SetNull)
+  phoneNumber   PhoneNumber?       @relation(fields: [phoneNumberId], references: [id], onDelete: SetNull)
+  transcripts   TranscriptSegment[]
+  toolCalls     ToolCall[]
+  usageRecords  UsageRecord[]
+
+  @@index([orgId])
+  @@index([agentId])
+  @@index([status])
+  @@index([startedAt])
+}
+
+// ============================================================
+// Transcript Segments
+// ============================================================
+model TranscriptSegment {
+  id          String   @id @default(uuid())
+  callId      String
+  role        String   // user | assistant | system
+  content     String
+  startedAtMs Int?     // milliseconds offset from call start
+  endedAtMs   Int?
+  confidence  Float?
+  isFinal     Boolean  @default(true)
+  createdAt   DateTime @default(now())
+
+  call Call @relation(fields: [callId], references: [id], onDelete: Cascade)
+
+  @@index([callId])
+}
+
+// ============================================================
+// Tool Calls (during conversations)
+// ============================================================
+model ToolCall {
+  id        String   @id @default(uuid())
+  callId    String
+  toolName  String
+  input     String   @default("{}") // JSON
+  output    String   @default("{}") // JSON
+  latencyMs Int?
+  status    String   @default("pending") // pending | success | failed | timeout
+  calledAt  DateTime @default(now())
+
+  call Call @relation(fields: [callId], references: [id], onDelete: Cascade)
+
+  @@index([callId])
+}
+
+// ============================================================
+// Webhooks
+// ============================================================
+model Webhook {
+  id        String   @id @default(uuid())
+  orgId     String
+  url       String
+  events    String   @default("[]") // JSON array: ["call.started", "call.ended", ...]
+  secret    String   // HMAC signing secret
+  active    Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  organization Organization      @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  deliveries   WebhookDelivery[]
+
+  @@index([orgId])
+}
+
+// ============================================================
+// Webhook Deliveries
+// ============================================================
+model WebhookDelivery {
+  id           String   @id @default(uuid())
+  webhookId    String
+  eventType    String
+  payload      String   @default("{}") // JSON
+  statusCode   Int?
+  responseBody String?
+  attemptCount Int      @default(1)
+  status       String   @default("pending") // pending | delivered | failed
+  deliveredAt  DateTime @default(now())
+
+  webhook Webhook @relation(fields: [webhookId], references: [id], onDelete: Cascade)
+
+  @@index([webhookId])
+}
+
+// ============================================================
+// Usage Records (for billing)
+// ============================================================
+model UsageRecord {
+  id          String   @id @default(uuid())
+  orgId       String
+  callId      String?
+  metricType  String   // stt_seconds | llm_tokens | tts_chars | call_minutes
+  quantity    Float
+  unitCostUsd Float    @default(0)
+  recordedAt  DateTime @default(now())
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  call         Call?         @relation(fields: [callId], references: [id], onDelete: SetNull)
+
+  @@index([orgId])
+  @@index([callId])
+  @@index([metricType])
+  @@index([recordedAt])
+}
+
+// ============================================================
+// NeuroforgAI Hub: Chat Sessions (with memory)
+// ============================================================
+model ChatSession {
+  id            String   @id @default(uuid())
+  orgId         String
+  title         String?
+  backendType   String   // 'n8n' | 'openai'
+  n8nWebhookUrl String?
+  messages      String   @default("[]")  // JSON array of messages
+  entities      String   @default("{}") // JSON: extracted entities
+  summary       String?                  // Rolling summary
+  turnCount     Int      @default(0)
+  tokenCount    Int      @default(0)
+  pinned        Boolean  @default(false)
+  archived      Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([backendType])
+}
+
+// ============================================================
+// NeuroforgAI Hub: Generated Content (images, video, audio)
+// ============================================================
+model GeneratedContent {
+  id             String   @id @default(uuid())
+  orgId          String
+  type           String   // 'image' | 'video' | 'tts' | 'stt'
+  backendType    String?  // 'n8n' | 'dalle' | 'gemini' | 'openai'
+  prompt         String?
+  negativePrompt String?
+  outputUrl      String?
+  outputBase64   String?
+  outputText     String?
+  model          String?
+  settings       String?  // JSON: size, quality, style etc
+  costUsd        Float?
+  createdAt      DateTime @default(now())
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([type])
+  @@index([backendType])
+}
+
+// ============================================================
+// NeuroforgAI Hub: Image Analysis Results
+// ============================================================
+model AnalysisResult {
+  id           String   @id @default(uuid())
+  orgId        String
+  backendType  String   // 'n8n' | 'gpt4o' | 'gemini'
+  analysisType String   // 'describe' | 'objects' | 'ocr' etc
+  imageUrl     String?
+  question     String?
+  result       String   @default("{}") // JSON: structured result
+  processingMs Int?
+  costUsd      Float?
+  createdAt    DateTime @default(now())
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([analysisType])
+}
+
+// ============================================================
+// NeuroforgAI Hub: User Backend Preferences
+// ============================================================
+model UserBackendConfig {
+  id              String   @id @default(uuid())
+  orgId           String   @unique
+  chatBackend     String   @default("openai")
+  imageBackend    String   @default("dalle")
+  analysisBackend String   @default("gpt4o")
+  configJson      String   @default("{}") // JSON: encrypted config per backend
+  updatedAt       DateTime @updatedAt
+}
+
+// ============================================================
+// NeuroforgAI Hub: VAPI Call Records
+// ============================================================
+model VapiCall {
+  id              String    @id @default(uuid())
+  orgId           String
+  vapiCallId      String    @unique
+  assistantId     String?
+  transcript      String?
+  summary         String?
+  recordingUrl    String?
+  durationSeconds Int?
+  costUsd         Float?
+  status          String
+  endedAt         DateTime?
+  createdAt       DateTime  @default(now())
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+  @@index([status])
+}
+
+// ============================================================
+// NeuroforgAI Hub: Voice Personas for VAPI
+// ============================================================
+model VoicePersona {
+  id              String   @id @default(uuid())
+  orgId           String
+  name            String
+  description     String?
+  systemPrompt    String
+  vapiAssistantId String?
+  voiceId         String?
+  avatarEmoji     String?
+  isDefault       Boolean  @default(false)
+  createdAt       DateTime @default(now())
+
+  organization Organization @relation(fields: [orgId], references: [id], onDelete: Cascade)
+
+  @@index([orgId])
+}
